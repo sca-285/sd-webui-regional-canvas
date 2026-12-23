@@ -1,19 +1,24 @@
-"""Regional prompts and regional LoRAs in one UNet pass (SD1 / SDXL).
+"""Layered prompts and LoRAs in one UNet pass (SD1 / SDXL).
 
-Regional prompts (attention couple): in every cross-attention layer the image
-tokens attend to the scene prompt and to each region's prompt as extra batch
-groups; the outputs are blended with each region's mask.
+A picture is a stack of layers, each with its own area:
+  whole picture   LoRAs everywhere (style, light, time of day)
+  background      everything outside the regions
+  regions         people, objects or areas
+  interactions    what two or more regions do together, laid over their members
 
-Regional LoRAs: a region's LoRAs are never merged into the model weights. Each
-patched layer gets a forward hook that adds the LoRA's output times the region's
-mask (image layers) or only in that region's attention group (cross-attention
-projections).
+Prompts (attention couple): in every cross-attention layer the image tokens
+attend to the main prompt and to each layer's prompt as extra batch groups; the
+outputs are blended with each layer's area.
 
-Final steps: from `until` on, the regions ease off (prompts to `final_prompt`,
-LoRAs to `final_lora`) so the scene prompt evens out light and seams.
+LoRAs are never merged into the model weights. Each patched layer gets a forward
+hook that adds the LoRA's output times its layer's area (image layers) or only in
+that layer's attention group (cross-attention projections). Every LoRA has its
+own share of the steps.
 
-Torch only; everything that touches the WebUI is in host.py. The approach is
-shared with Marionette Cast, but this package does not need Marionette.
+Final steps: from `until` on, a layer eases off (prompt to 0, LoRAs to
+`final_lora`) so the main prompt evens out light and seams.
+
+Torch only; everything that touches the WebUI is in host.py.
 """
 from __future__ import annotations
 
@@ -39,14 +44,26 @@ def tile_tokens(t, length):
 
 
 class Region:
-    """One region: mask (H, W) in [0, 1] at latent size, its cross-attention
-    context (1, T, C) and its LoRA layers {module name: LayerDelta}."""
+    """One layer. `mask` (H, W) at latent size is where its LoRAs act; `weight`
+    (H, W) is its share of the cross-attention. `context` / `negative` are (1, T, C)
+    or None (then the main prompt's). `loras` = {module name: [(delta, from, to)]}
+    with from / to in shares of the steps. `everywhere`: a whole-picture layer,
+    with no attention group of its own."""
 
-    def __init__(self, name, mask, context=None, loras=None):
+    def __init__(self, name, mask, weight=None, context=None, negative=None, loras=None, until=0.75, final_lora=0.35, everywhere=False):
         self.name = name
         self.mask = mask
-        self.context = context
+        self.weight = mask if weight is None else weight
+        self.context, self.negative = context, negative
         self.loras = loras or {}
+        self.until, self.final_lora = until, final_lora
+        self.everywhere = everywhere
+
+    def ease(self, t, final):
+        """1 until `until`, then linearly down to `final` at the last step."""
+        if self.everywhere or t <= self.until or self.until >= 1:
+            return 1.0
+        return 1.0 + (final - 1.0) * min(1.0, (t - self.until) / (1 - self.until))
 
 
 class LayerDelta:
@@ -56,6 +73,13 @@ class LayerDelta:
         self.scale = scale
         self.down, self.up, self.full = down, up, full
         self._cache = {}
+
+    def fits(self, shape):
+        """Whether it matches a weight of this shape (a LoRA of another model may
+        share layer names, not sizes)."""
+        if self.full is not None:
+            return tuple(self.full.shape) == tuple(shape)
+        return self.up.shape[0] == shape[0] and self.down.shape[1] == shape[1] and self.up.shape[1] == self.down.shape[0]
 
     def nbytes(self):
         return sum(t.numel() * 2 for t in (self.down, self.up, self.full) if t is not None)  # fp16
@@ -83,28 +107,17 @@ class LayerDelta:
 class Couple:
     """Everything one sampling pass needs; patches and hooks read it."""
 
-    def __init__(self, regions, until=0.75, final_prompt=0.0, final_lora=0.35, progress=None):
-        self.regions = [r for r in regions if r.mask is not None]
-        self.until = until
-        self.final_prompt = final_prompt
-        self.final_lora = final_lora
+    def __init__(self, regions, scene=None, progress=None):
+        self.groups = [r for r in regions if not r.everywhere]
+        self.regions = self.groups + [r for r in regions if r.everywhere]
+        self.scene = scene  # main prompt re-encoded with the whole-picture LoRAs, or None
         self.progress = progress or (lambda: 0.0)
         self.latent_hw = None
-        self._masks = {}
+        self._maps = {}
         self._batch = None
         self.hooks = []
-        self.calls = 0
 
-    # ------------------------------------------------------------- schedule
-    def ease(self, final):
-        """1 until `until`, then linearly down to `final` at the last step."""
-        t = float(self.progress())
-        if t <= self.until or self.until >= 1:
-            return 1.0
-        k = min(1.0, (t - self.until) / (1 - self.until))
-        return 1.0 + (final - 1.0) * k
-
-    # ---------------------------------------------------------------- masks
+    # ---------------------------------------------------------------- areas
     def grid(self, tokens):
         """(h, w) of an image layer with `tokens` positions at this latent size."""
         H, W = self.latent_hw
@@ -114,31 +127,31 @@ class Couple:
                 return h, w
         return None
 
-    def masks(self, h, w, device, dtype):
-        key = (h, w, device, dtype)
-        m = self._masks.get(key)
+    def maps(self, kind, h, w, device, dtype):
+        """`mask` or `weight` of every layer, (N, h, w)."""
+        key = (kind, h, w, device, dtype)
+        m = self._maps.get(key)
         if m is None:
-            stack = torch.stack([r.mask.float() for r in self.regions])[:, None]
-            m = F.interpolate(stack, size=(h, w), mode="area" if h <= stack.shape[-2] else "bilinear", align_corners=None if h <= stack.shape[-2] else False)
+            m = torch.stack([getattr(r, kind).float() for r in self.regions])[:, None]
+            m = F.interpolate(m, size=(h, w), mode="area") if h <= m.shape[-2] else F.interpolate(m, size=(h, w), mode="bilinear", align_corners=False)
             m = m[:, 0].clamp(0, 1).to(device=device, dtype=dtype)
-            self._masks[key] = m
+            self._maps[key] = m
         return m
 
     def weights(self, h, w, device, dtype):
-        """Blend weights (1 + N, h*w): common prompt first, then each region."""
-        m = self.masks(h, w, device, dtype).flatten(1) * self.ease(self.final_prompt)
-        total = m.sum(0, keepdim=True)
-        m = m / total.clamp(min=1.0)
-        base = (1 - m.sum(0, keepdim=True)).clamp(min=0)
-        return torch.cat([base, m], 0)
+        """Blend weights (1 + groups, h*w): the main prompt first."""
+        t = float(self.progress())
+        n = len(self.groups)
+        ease = torch.tensor([r.ease(t, 0.0) for r in self.groups], device=device, dtype=dtype)
+        m = self.maps("weight", h, w, device, dtype)[:n].flatten(1) * ease[:, None]
+        return torch.cat([(1 - m.sum(0, keepdim=True)).clamp(min=0), m], 0)
 
     # ---------------------------------------------------- attention couple
     def attn2_patch(self, n, context, value, extra_options):
-        if not self.regions or self.latent_hw is None or self.grid(n.shape[1]) is None:
-            self._batch = None
+        self._batch = None
+        if self.latent_hw is None or self.grid(n.shape[1]) is None:
             return n, context, value
-        B = n.shape[0]
-        G = 1 + len(self.regions)
+        B, G = n.shape[0], 1 + len(self.groups)
         cou = extra_options.get("cond_or_uncond") or [0]
         chunk = B // len(cou) if B % len(cou) == 0 else B
         is_cond = torch.zeros(B, dtype=torch.bool)
@@ -146,19 +159,22 @@ class Couple:
             if c == 0:
                 is_cond[i * chunk:(i + 1) * chunk] = True
         L = context.shape[1]
-        for r in self.regions:
-            L = lcm(L, r.context.shape[1])
+        for c in [self.scene] + [c for r in self.groups for c in (r.context, r.negative)]:
+            if c is not None:
+                L = lcm(L, c.shape[1])
         if L > 77 * 64:  # absurd lengths: skip the couple rather than blow up memory
-            self._batch = None
             return n, context, value
+        is_cond = is_cond.to(context.device)[:, None, None]
         own = tile_tokens(context, L)
-        groups = [own]
-        for r in self.regions:
-            rc = tile_tokens(r.context.to(device=context.device, dtype=context.dtype), L).expand(B, -1, -1)
-            groups.append(torch.where(is_cond.to(context.device)[:, None, None], rc, own))
-        ctx = torch.cat(groups, 0)
+
+        def pick(c, rows, other):
+            if c is None:
+                return other
+            return torch.where(rows, tile_tokens(c.to(device=context.device, dtype=context.dtype), L).expand(B, -1, -1), other)
+
+        main = pick(self.scene, is_cond, own)
+        ctx = torch.cat([main] + [pick(r.negative, ~is_cond, pick(r.context, is_cond, main)) for r in self.groups], 0)
         self._batch = (B, G)
-        self.calls += 1
         return n.repeat(G, 1, 1), ctx, ctx
 
     def attn2_output_patch(self, out, extra_options):
@@ -173,19 +189,14 @@ class Couple:
         out = out.view(G, B, out.shape[1], out.shape[2])
         return (out * wts[:, None, :, None]).sum(0)
 
-    # ------------------------------------------------------- regional LoRA
+    # --------------------------------------------------------------- LoRAs
     def install(self, modules):
-        """Forward hooks on every layer a region's LoRA touches."""
+        """Forward hooks on every layer a LoRA touches."""
         self.remove()
-        names = set()
-        for r in self.regions:
-            names.update(r.loras)
-        for name in names:
+        for name in {n for r in self.regions for n in r.loras}:
             mod = modules.get(name)
-            if mod is None:
-                continue
-            group = bool(ATTN2_GROUP.search(name))
-            self.hooks.append(mod.register_forward_hook(self._hook(name, group)))
+            if mod is not None:
+                self.hooks.append(mod.register_forward_hook(self._hook(name, bool(ATTN2_GROUP.search(name)))))
         return len(self.hooks)
 
     def remove(self):
@@ -193,53 +204,66 @@ class Couple:
             h.remove()
         self.hooks = []
 
+    def _active(self, layers):
+        """(index, layer, [deltas], strength) of the layers that act at this step."""
+        t = float(self.progress())
+        out = []
+        for i, r, parts in layers:
+            k = r.ease(t, r.final_lora)
+            on = [d for d, lo, hi in parts if lo <= t + 1e-6 and (t < hi - 1e-6 or hi >= 1)]
+            if on and k > 0:
+                out.append((i, r, on, k))
+        return out
+
     def _hook(self, name, group):
-        regions = [(i, r) for i, r in enumerate(self.regions) if name in r.loras]
+        layers = [(i, r, r.loras[name]) for i, r in enumerate(self.regions) if name in r.loras]
 
         def hook(module, inputs, output):
             if self.latent_hw is None or not inputs:
                 return output
             x = inputs[0]
-            k = self.ease(self.final_lora)
-            if k <= 0:
+            active = self._active(layers)
+            if not active:
                 return output
             if group:
-                if self._batch is None:
+                if self._batch is None or output.shape[0] != self._batch[0] * self._batch[1]:
                     return output
-                B, G = self._batch
-                if output.shape[0] != B * G:
-                    return output
+                B = self._batch[0]
                 out = output.clone()
-                for i, r in regions:
-                    s = slice((i + 1) * B, (i + 2) * B)
-                    out[s] = out[s] + r.loras[name](module, x[s]) * k
+                for i, r, deltas, k in active:
+                    s = slice(None) if r.everywhere else slice((i + 1) * B, (i + 2) * B)
+                    for d in deltas:
+                        out[s] = out[s] + d(module, x[s]) * k
                 return out
             if x.dim() == 4:
                 hw = tuple(output.shape[-2:])
                 if self.grid(hw[0] * hw[1]) != hw:
-                    return output
-                m = self.masks(hw[0], hw[1], output.device, output.dtype)
-                for i, r in regions:
-                    output = output + r.loras[name](module, x) * (m[i] * k)[None, None]
-                return output
-            if x.dim() == 3:
-                hw = self.grid(x.shape[1])
-                if hw is None or output.shape[1] != x.shape[1]:
-                    return output
-                m = self.masks(hw[0], hw[1], output.device, output.dtype).flatten(1)
-                for i, r in regions:
-                    output = output + r.loras[name](module, x) * (m[i] * k)[None, :, None]
-                return output
-            return output  # no image positions (e.g. time embedding): left alone
+                    hw = None
+                shape = (1, 1, *hw) if hw else None
+            elif x.dim() == 3:
+                hw = self.grid(x.shape[1]) if output.shape[1] == x.shape[1] else None
+                shape = (1, -1, 1)
+            else:
+                hw = None  # no image positions (e.g. time embedding)
+            for i, r, deltas, k in active:
+                if r.everywhere:
+                    area = k
+                elif hw is None:
+                    continue
+                else:
+                    area = self.maps("mask", *hw, output.device, output.dtype)[i].reshape(shape) * k
+                for d in deltas:
+                    output = output + d(module, x) * area
+            return output
 
         return hook
 
 
-# ------------------------------------------------------------------ masks
+# ------------------------------------------------------------------ areas
 def _profile(lo, hi, n, sigma, view):
     """Soft 0..1 profile of the interval [lo, hi] over n cells. `view` = (start,
     end) of the picture those cells show. A side on the picture's border does not
-    fade out, or the border would fall back to the scene."""
+    fade out, or the border would fall back to the main prompt."""
     a, b = view
     x = a + (torch.arange(n, dtype=torch.float32) + 0.5) / n * (b - a)
     s = max(sigma, 0.25 * (b - a) / n) * math.sqrt(2)
@@ -248,32 +272,92 @@ def _profile(lo, hi, n, sigma, view):
     return (left * right).clamp(0, 1)
 
 
-def box_masks(boxes, size, feather=(0.0, 0.0), view=(0.0, 0.0, 1.0, 1.0)):
-    """Float masks (H, W) for boxes (x, y, w, h) in fractions of the picture,
-    back to front: a box in front takes the area it shares with those behind.
-    `feather` = edge softness as a fraction of the width and height."""
+def _blur(m, sx, sy):
+    """Gaussian blur of (H, W), sigmas in cells; the border is repeated."""
+    for sigma, dim in ((sx, 1), (sy, 0)):
+        if sigma < 0.3:
+            continue
+        size = m.shape[dim]
+        r = min(int(math.ceil(3 * sigma)), size - 1)
+        if r < 1:
+            continue
+        k = torch.exp(-0.5 * (torch.arange(-r, r + 1, dtype=torch.float32) / sigma) ** 2)
+        k = k / k.sum()
+        t = m if dim == 1 else m.T
+        t = F.conv1d(F.pad(t[:, None], (r, r), mode="replicate"), k[None, None])[:, 0]
+        m = t if dim == 1 else t.T
+    return m
+
+
+def decode_paint(text):
+    """Hand-painted shape: "cols,rows,runs" with run lengths in base 36, joined by
+    dots, that start with an empty run. (rows, cols) of 0 / 1, or None."""
+    try:
+        cols, rows, runs = str(text).split(",", 2)
+        cols, rows = int(cols), int(rows)
+        if not (0 < cols <= 256 and 0 < rows <= 256):
+            return None
+        flat, pos, on = torch.zeros(cols * rows), 0, False
+        for r in runs.split("."):
+            r = int(r, 36)
+            if on:
+                flat[pos:pos + r] = 1
+            pos, on = pos + r, not on
+            if pos >= cols * rows:
+                break
+        return flat.view(rows, cols)
+    except ValueError:
+        return None
+
+
+def area(box, size, shape="box", paint=None, feather=(0.0, 0.0), view=(0.0, 0.0, 1.0, 1.0)):
+    """Soft area (H, W) of a box, ellipse or painted shape. `box` = (x, y, w, h) in
+    fractions of the picture, `feather` = edge softness in the same unit."""
     W, H = size
+    x, y, w, h = box
+    if shape == "paint" and paint is None:
+        shape = "box"
+    if shape == "box":
+        return _profile(y, y + h, H, feather[1] / 2, (view[1], view[3]))[:, None] * _profile(x, x + w, W, feather[0] / 2, (view[0], view[2]))[None]
+    S = 4  # supersampling
+    u = (view[0] + (torch.arange(W * S) + 0.5) / (W * S) * (view[2] - view[0]) - x) / w
+    v = (view[1] + (torch.arange(H * S) + 0.5) / (H * S) * (view[3] - view[1]) - y) / h
+    if shape == "ellipse":
+        m = ((2 * u - 1)[None] ** 2 + (2 * v - 1)[:, None] ** 2 <= 1).float()
+    else:
+        rows, cols = paint.shape
+        iu, iv = (u * cols).floor().long(), (v * rows).floor().long()
+        m = paint[iv.clamp(0, rows - 1)][:, iu.clamp(0, cols - 1)]
+        m = m * ((iu >= 0) & (iu < cols))[None] * ((iv >= 0) & (iv < rows))[:, None]
+    m = F.avg_pool2d(m[None, None], S)[0, 0]
+    return _blur(m, feather[0] / 2 / (view[2] - view[0]) * W, feather[1] / 2 / (view[3] - view[1]) * H).clamp(0, 1)
+
+
+def link_box(boxes, where="around"):
+    """Box of an interaction: around its members, or where they meet (their
+    overlap, or the gap between them, with some room)."""
+    x0, y0, x1, y1 = zip(*[(x, y, x + w, y + h) for x, y, w, h in boxes])
+    if where != "meet":
+        return min(x0), min(y0), max(x1) - min(x0), max(y1) - min(y0)
     out = []
-    for x, y, w, h in boxes:
-        px = _profile(x, x + w, W, feather[0] / 2, (view[0], view[2]))
-        py = _profile(y, y + h, H, feather[1] / 2, (view[1], view[3]))
-        m = py[:, None] * px[None, :]
-        out = [o * (1 - m) for o in out]
-        out.append(m)
-    return out
+    for lo, hi in ((max(x0), min(x1)), (max(y0), min(y1))):
+        lo, hi = min(lo, hi) - 0.06, max(lo, hi) + 0.06
+        out.append((max(0.0, lo), min(1.0, hi)))
+    (a, b), (c, d) = out
+    return a, c, b - a, d - c
 
 
-class Sum:
-    """Several LoRAs on the same layer."""
-
-    def __init__(self, parts):
-        self.parts = parts
-
-    def __call__(self, module, x):
-        out = self.parts[0](module, x)
-        for d in self.parts[1:]:
-            out = out + d(module, x)
-        return out
+def stack(areas, linked=()):
+    """Regions back to front: one in front takes the area it shares with those
+    behind, unless both belong to one interaction (then they share it). Returns
+    the areas and what is left over for the background."""
+    out = []
+    for i, m in enumerate(areas):
+        out = [o if frozenset((j, i)) in linked else o * (1 - m) for j, o in enumerate(out)] + [m]
+    if not out:
+        return [], None
+    total = torch.stack(out).sum(0)
+    return [o / total.clamp(min=1.0) for o in out], (1 - total).clamp(min=0)
 
 
 def layer_delta(adapter, weight_shape, strength):

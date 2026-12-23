@@ -149,11 +149,11 @@ def region(x_, y, w, h, prompt="", loras=(), name="r"):
     return dict(name=name, x=x_, y=y, w=w, h=h, prompt=prompt, loras=[{"n": n, "w": s} for n, s in loras])
 
 
-def run(regions, cfg=1.0, active=True, step=0, until=1.0, end=1.0, feather=0, c=pos, **kw):
+def run(regions, cfg=1.0, active=True, step=0, until=1.0, end=1.0, feather=0, c=pos, more=None, **kw):
     shared.state.sampling_steps, shared.state.sampling_step = 20, step
     p = types.SimpleNamespace(sd_model=types.SimpleNamespace(forge_objects=types.SimpleNamespace(unet=base, clip=None)), width=W * 8, height=H * 8,
-                              prompt="scene", prompts=["scene"] * B, steps=20, extra_generation_params={}, is_hr_pass=False, **kw)
-    script.process(p, json.dumps(dict(on=True, until=until, end=end, feather=feather, regions=regions)))
+                              prompt="scene", prompts=["scene"] * B, negative_prompt="bad", steps=20, extra_generation_params={}, is_hr_pass=False, **kw)
+    script.process(p, json.dumps(dict(on=True, until=until, end=end, feather=feather, regions=regions, **(more or {}))))
     script.process_before_every_sampling(p=p, x=x, noise=x, c=None, uc=None)
     if active != bool(p._regional_canvas["active"]):
         fails.append("active state")
@@ -265,11 +265,25 @@ with torch.no_grad():
     ok("before `until` nothing eases off", err(a, b) < 1e-6)
 
     # the LoRA term itself, layer by layer
-    m = regional.box_masks([(0, 0, .5, 1), (.25, 0, .75, 1)], (W, H))
-    ok("front region takes the shared area", m[0][:, W // 4 + 1:].max() < 0.02 and m[1][:, W // 4 + 1:].min() > 0.98 and m[0][:, :W // 4 - 1].min() > 0.98)
-    ok("no fade at the picture's border", regional.box_masks([full], (W, H), (.2, .2))[0].min() == 1)
-    crop = regional.box_masks([(0.5, 0, .5, 1)], (W, H), view=(.5, 0, 1, 1))[0]
-    ok("\"Only masked\" crop inside a region is all region", crop[:, 1:].min() > 0.98, float(crop.min()))
+    size = (W, H)
+    whole, left, right = (0, 0, 1, 1), (0, 0, .5, 1), (.25, 0, .75, 1)
+    m, rest = regional.stack([regional.area(left, size), regional.area(right, size)])
+    ok("front region takes the shared area", m[0][:, W // 4 + 1:].max() < 0.02 and m[1][:, W // 4 + 1:].min() > 0.98 and m[0][:, :W // 4 - 1].min() > 0.98 and rest.max() < .6)
+    m, _ = regional.stack([regional.area(left, size), regional.area(right, size)], {frozenset((0, 1))})
+    ok("members of an interaction share it evenly", abs(m[0][8, 9] - .5) < .02 and abs(m[1][8, 9] - .5) < .02 and m[0][8, 0] > .98)
+    ok("no fade at the picture's border", all(regional.area(whole, size, k, torch.ones(4, 4), (.2, .2)).min() > .999 for k in ("box", "paint")))
+    ok("\"Only masked\" crop inside a region is all region", all(regional.area((.5, 0, .5, 1), size, k, torch.ones(4, 4), view=(.5, 0, 1, 1))[:, 1:].min() > .97 for k in ("box", "paint")))
+    e = regional.area((.25, .25, .5, .5), size, "ellipse")
+    ok("ellipse covers pi / 4 of its box", abs(e.sum() / (W * H * .25) - .785) < .03 and e[8, 12] == 1 and e[4, 6] < .5, float(e.sum()))
+    pm = regional.decode_paint("4,2,1.2.2.1.2")
+    ok("painted shape decodes", pm.tolist() == [[0, 1, 1, 0], [0, 1, 0, 0]], pm.tolist())
+    a_ = regional.area((.5, 0, .5, 1), size, "paint", pm)
+    ok("painted shape lands in its box", a_[2, 16] == 1 and a_[2, 13] == 0 and a_[12, 19] == 0 and a_[:, :12].max() == 0)
+    ok("bad painted shapes don't break", all(regional.decode_paint(t) is None for t in ("", "x", "4,2", "0,0,1", "4,2,1.!")))
+    around = regional.link_box([(.1, .2, .2, .6), (.6, .1, .3, .5)])
+    ok("interaction area: around its members", all(abs(g - want) < 1e-6 for g, want in zip(around, (.1, .1, .8, .7))), around)
+    gx, gy, gw, gh = regional.link_box([(.1, .2, .2, .6), (.6, .1, .3, .5)], "meet")
+    ok("interaction area: the gap where they meet", abs(gx - .24) < 1e-6 and abs(gx + gw - .66) < 1e-6 and abs(gy - .14) < 1e-6 and abs(gy + gh - .66) < 1e-6)
 
     layer = next(n for n in names if n.endswith("attn1.to_q"))
     mod = dict(dm.named_modules())[layer]
@@ -279,8 +293,8 @@ with torch.no_grad():
         def fn(module, i, o):
             grabbed.setdefault(tag, (i[0].detach().clone(), o.detach().clone()))
         return fn
-    c = regional.Couple([regional.Region("r", regional.box_masks([(0, 0, .5, 1)], (W, H))[0], pos[:1],
-                                         host.lora_deltas(base, host.read_lora(str(tmp / "knight.safetensors")), .8, host.unet_modules(base)))], until=1.0)
+    parts = {k: [(d, 0, 1)] for k, d in host.lora_deltas(base, host.read_lora(str(tmp / "knight.safetensors")), .8, host.unet_modules(base)).items()}
+    c = regional.Couple([regional.Region("r", regional.area(left, size), context=pos[:1], loras=parts, until=1.0)])
     c.latent_hw = (H, W)
     n_hooks = c.install(host.unet_modules(base))
     ok("hooks land on every layer of the LoRA", n_hooks == len(names) + sum(k.endswith("proj_in") for k, _ in dm.named_modules()), n_hooks)
@@ -297,10 +311,73 @@ with torch.no_grad():
     out, _ = run(both, cfg=0.0)
     ok("region prompts leave the negative prediction alone", err(out, uncond_only) < 1e-4, f"{err(out, uncond_only):.1e}")
 
+    # ---- layers
+    def lora(n, w=.8, a=0, b=1):
+        return dict(n=n, w=w, a=a, b=b)
+    knight = merged([("knight", .8)], pos)
+    out, _ = run([], more=dict(whole=dict(loras=[lora("knight")])))
+    ok("whole-picture LoRA == the LoRA merged into the model, no regions needed", err(out, knight) < 1e-3 * err(knight, plain) + 1e-5, f"error {err(out, knight):.1e}, effect {err(knight, plain):.1e}")
+    out, _ = run([], more=dict(whole=dict(loras=[lora("knight")])), cfg=0.0)
+    ref = merged([("knight", .8)], pos, 0.0)
+    ok("whole-picture LoRA reaches the negative prediction too", err(out, ref) < 1e-3 * err(ref, uncond_only) + 1e-5)
+    out, _ = run(both, more=dict(whole=dict(loras=[lora("knight")])))
+    saved = {n: m_.weight.data.clone() for n, m_ in dm.named_modules() if n in names or n.endswith("proj_in")}
+    for n, d in host.lora_deltas(base, host.read_lora(str(tmp / "knight.safetensors")), .8, host.unet_modules(base)).items():
+        m_ = dict(dm.named_modules())[n[len("diffusion_model."):]]
+        m_.weight.data += d.scale * (d.up.flatten(1) @ d.down.flatten(1)).view_as(m_.weight)
+    ref, _ = run(both)
+    for n, w_ in saved.items():
+        dict(dm.named_modules())[n].weight.data = w_
+    ok("whole-picture LoRA under regions == regions on the merged model", err(out, ref) < 1e-3 * err(ref, none) + 1e-5, f"error {err(out, ref):.1e}, effect {err(ref, none):.1e}")
+
+    early = dict(whole=dict(loras=[lora("knight", b=.5)]))
+    ok("a LoRA for the first half: on at step 9, off at step 10 of 20", err(run([], more=early, step=9)[0], knight) < 1e-4 and err(run([], more=early, step=10)[0], plain) == 0)
+    late = dict(whole=dict(loras=[lora("knight", a=.5)]))
+    ok("a LoRA for the second half: the other way round", err(run([], more=late, step=9)[0], plain) == 0 and err(run([], more=late, step=19)[0], knight) < 1e-4)
+
+    out, _ = run([], more=dict(bg=dict(prompt="red armor")))
+    ok("background alone fills the picture", err(out, predict(base, red)) < 1e-4)
+    out, _ = run([region(*full, prompt="blue robe")], more=dict(bg=dict(prompt="red armor")))
+    blue = ctx_of["scene, blue robe"].expand(B, -1, -1)
+    ok("background stops at a region that covers it", err(out, predict(base, blue)) < 1e-4)
+
+    two = [dict(region(0, 0, .5, 1, "red armor", name="L"), id="l"), dict(region(.5, 0, .5, 1, "blue robe", name="R"), id="r")]
+    link = dict(of=["l", "r"], area="around", s=1.0, prompt="holding hands")
+    out, p = run(two, more=dict(links=[link]))
+    hands = ctx_of["scene, holding hands"].expand(B, -1, -1)
+    ok("interaction at full strength around both == its prompt alone", err(out, predict(base, hands)) < 1e-4 and p.n_passes == 1)
+    apart = [dict(two[0], w=.4), dict(two[1], x=.6, w=.4)]
+    zero, _ = run(apart, more=dict(links=[dict(link, s=0.0)]))
+    ok("interaction at strength 0 == without it", err(zero, run(apart)[0]) < 1e-4)
+    half_, _ = run(two, more=dict(links=[dict(link, s=.5)]))
+    ok("in between it does both", err(half_, none) > 1e-3 and err(half_, out) > 1e-3)
+    out, _ = run(two, more=dict(links=[dict(link, of=["l", "gone"])]))
+    ok("an interaction without its members is dropped", err(out, none) == 0)
+    out, _ = run([dict(region(0, 0, 1, 1), id="l"), dict(region(0, 0, 1, 1), id="r")], more=dict(links=[link]))
+    ok("members need no prompt or LoRA of their own", err(out, predict(base, hands)) < 1e-4)
+
+    out, _ = run([dict(region(*full, prompt="red armor"), neg="hat")], cfg=0.0)
+    badhat = ctx_of["bad, hat"].expand(B, -1, -1)
+    ok("a region's own negative prompt reaches only the negative prediction", err(out, predict(base, badhat)) < 1e-4)
+    out, _ = run([dict(region(*full, prompt="red armor"), neg="hat")])
+    ok("... and leaves the positive one alone", err(out, predict(base, red)) < 1e-4)
+    out, _ = run([dict(region(*full, prompt="red armor"), s=0)], cfg=1.0)
+    ok("region prompt strength 0 == the main prompt", err(out, plain) < 1e-4)
+    out, _ = run([dict(region(*full, prompt="red armor"), hide=True), region(*full, prompt="blue robe")])
+    ok("a hidden region is left out", err(out, predict(base, blue)) < 1e-4)
+    out, _ = run([dict(region(*full, prompt="red armor"), blend="soft"), ], step=14, until=1.0)
+    ok("a region can ease off on its own schedule", err(out, predict(base, red)) > 1e-4)
+
+    te_only = te_file("te_light", names[:1])
+    encoded.clear()
+    run([region(*full, prompt="red armor")], more=dict(whole=dict(loras=[lora("te_light", .6)])))
+    ok("whole-picture LoRA's text encoder part reaches the main prompt and the regions", [e for e in encoded] == [("scene", [(te_only, .6)]), ("scene, red armor", [(te_only, .6)])], encoded)
+
     # nothing left behind
     ok("no hooks left after a generation", not any(m._forward_hooks for m in dm.modules()) and not script_mod._ACTIVE)
     ok("the plain model is unchanged", err(predict(base, pos), plain) == 0)
     out, _ = run([region(*full, prompt="red armor", loras=[("flux_one", 1.0), ("missing", 1.0)])])
+    ok("a LoRA whose layers have other sizes is skipped", host.lora_deltas(base, host.read_lora(te_file("te", names)), 1, host.unet_modules(base)) == {})
     ok("LoRAs that don't fit or are missing are skipped, the prompt still works", err(out, predict(base, red)) < 1e-4)
     out, p = run([region(*full, prompt="red armor")], active=False, _marionette_cast={"characters": [1]})
     ok("pauses when Marionette Cast is active", err(out, plain) == 0)
@@ -309,7 +386,7 @@ with torch.no_grad():
     ok("typed <lora:> and prompt editing in a region prompt", encoded and encoded[0][0] == "scene, red armor" and encoded[0][1] == [(str(tmp / "witch.safetensors"), .4)], encoded[:1])
 
     # PNG info
-    _, p = run([region(.1, .1, .3, .8, 'say "hi", {ok}: a\nb', [("knight", .8)], name="Kỵ sĩ")])
+    _, p = run([dict(id="a", shape="paint", m="4,2,1.2.2.1.2", s=.5, f=8, blend="strict", c=2, **region(.1, .1, .3, .8, 'say "hi", {ok}: a\nb', [("knight", .8)], name="Kỵ sĩ"))], more=dict(bg=dict(prompt="đêm", loras=[lora("witch", b=.4)])))
     from modules.infotext_utils import parse_generation_parameters, quote
     text = "a cat\nNegative prompt: dog\nSteps: 20, " + ", ".join(f"{k}: {quote(v)}" for k, v in p.extra_generation_params.items()) + ", Seed: 1"
     back = parse_generation_parameters(text).get("Regional Canvas")

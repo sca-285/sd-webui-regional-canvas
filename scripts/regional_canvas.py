@@ -1,11 +1,7 @@
-"""Regional Canvas: draw regions on the picture, give each its own prompt and LoRAs.
+"""Regional Canvas: layers on the picture, each with its own prompt and LoRAs.
 
 The panel is drawn by javascript/regional_canvas.js; it keeps everything in one
-JSON textbox, which is also what the API and the PNG info carry:
-{"on": true, "until": 0.75, "end": 0.35, "feather": 24,
- "regions": [{"name": "Knight", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.8,
-              "prompt": "...", "loras": [{"n": "file_name", "w": 0.8}]}]}
-Regions are listed back to front, in fractions of the picture.
+JSON textbox, which is also what the API and the PNG info carry (see README).
 """
 import json
 import os
@@ -23,6 +19,8 @@ if EXT_DIR not in sys.path:
 
 INFO = "Regional Canvas"
 MAX_REGIONS = 8
+MAX_LINKS = 6
+BLENDS = {"soft": (0.55, 0.2), "balanced": (0.75, 0.35), "strict": (0.95, 0.7)}
 _ACTIVE = set()  # couples with hooks on the UNet right now
 
 
@@ -38,33 +36,76 @@ def _num(v, default, lo, hi):
     return min(hi, max(lo, v)) if v == v else default
 
 
+def _list(v):
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def _text(d, key):
+    return str(d.get(key) or "").strip()
+
+
+def _loras(d):
+    out = []
+    for l in _list(d.get("loras")):
+        lo, hi = _num(l.get("a"), 0, 0, 1), _num(l.get("b"), 1, 0, 1)
+        if l.get("n") and hi > lo:
+            out.append({"n": str(l["n"]), "w": _num(l.get("w"), 1.0, -4, 4), "r": str(l.get("r") or "other"), "a": lo, "b": hi})
+    return out
+
+
 def parse_state(text):
-    """The panel's JSON as clean settings, or None when there is nothing to do."""
+    """The panel's JSON as clean settings, or None when there is nothing to do.
+    Everything but the regions' boxes has a default, so older PNG info still loads."""
     try:
         s = json.loads(text or "{}")
     except (TypeError, ValueError):
         return None
     if not isinstance(s, dict) or not s.get("on"):
         return None
-    regions = []
-    for i, r in enumerate((s.get("regions") or [])[:MAX_REGIONS]):
-        if not isinstance(r, dict):
-            continue
+    out = {"on": True, "until": _num(s.get("until"), 0.75, 0, 1), "end": _num(s.get("end"), 0.35, 0, 1), "feather": _num(s.get("feather"), 24, 0, 256)}
+    whole = s.get("whole") if isinstance(s.get("whole"), dict) else {}
+    bg = s.get("bg") if isinstance(s.get("bg"), dict) else {}
+    out["whole"] = {"loras": _loras(whole)}
+    out["bg"] = {"prompt": _text(bg, "prompt"), "neg": _text(bg, "neg"), "loras": _loras(bg)}
+    out["regions"] = []
+    for i, r in enumerate(_list(s.get("regions"))[:MAX_REGIONS]):
         x, y = _num(r.get("x"), 0, 0, 1), _num(r.get("y"), 0, 0, 1)
         w, h = _num(r.get("w"), 0, 0, 1 - x), _num(r.get("h"), 0, 0, 1 - y)
-        loras = [{"n": str(l["n"]), "w": _num(l.get("w"), 1.0, -4, 4)} for l in r.get("loras") or [] if isinstance(l, dict) and l.get("n")]
-        prompt = str(r.get("prompt") or "").strip()
-        if w <= 0 or h <= 0 or not (prompt or loras):
+        if w <= 0 or h <= 0:
             continue
-        out = {"name": str(r.get("name") or f"Region {i + 1}"), "x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4),
-               "prompt": prompt, "loras": loras}
+        q = {"id": str(r.get("id") or f"r{i + 1}"), "name": str(r.get("name") or f"Region {i + 1}"), "kind": str(r.get("kind") or "person"),
+             "x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4),
+             "shape": r.get("shape") if r.get("shape") in ("ellipse", "paint") else "box",
+             "prompt": _text(r, "prompt"), "neg": _text(r, "neg"), "s": _num(r.get("s"), 1, 0, 1), "loras": _loras(r)}
+        if q["shape"] == "paint":
+            q["m"] = str(r.get("m") or "")
         if isinstance(r.get("c"), int):
-            out["c"] = r["c"]
-        regions.append(out)
-    if not regions:
+            q["c"] = r["c"]
+        if r.get("f") is not None:
+            q["f"] = _num(r["f"], out["feather"], 0, 256)
+        if r.get("blend") in BLENDS:
+            q["blend"] = r["blend"]
+        if r.get("hide"):
+            q["hide"] = True
+        out["regions"].append(q)
+    ids = {r["id"] for r in out["regions"]}
+    out["links"] = []
+    for i, k in enumerate(_list(s.get("links"))[:MAX_LINKS]):
+        of = [m for m in dict.fromkeys(str(m) for m in (k.get("of") if isinstance(k.get("of"), list) else [])) if m in ids]
+        if len(of) < 2:
+            continue
+        q = {"id": str(k.get("id") or f"k{i + 1}"), "name": str(k.get("name") or f"Interaction {i + 1}"), "of": of, "area": "meet" if k.get("area") == "meet" else "around",
+             "prompt": _text(k, "prompt"), "neg": _text(k, "neg"), "s": _num(k.get("s"), 0.5, 0, 1), "loras": _loras(k)}
+        if k.get("hide"):
+            q["hide"] = True
+        out["links"].append(q)
+    if not any(_used(q) for q in [out["whole"], out["bg"]] + out["regions"] + out["links"]):
         return None
-    return {"on": True, "until": _num(s.get("until"), 0.75, 0, 1), "end": _num(s.get("end"), 0.35, 0, 1),
-            "feather": _num(s.get("feather"), 24, 0, 256), "regions": regions}
+    return out
+
+
+def _used(layer):
+    return not layer.get("hide") and bool(layer.get("prompt") or layer.get("neg") or layer["loras"])
 
 
 def on_app_started(_demo, app):
@@ -167,7 +208,7 @@ class RegionalCanvasScript(scripts.Script):
 
     def _start(self, p, plan, x):
         from lib_regional_canvas import host
-        from lib_regional_canvas.regional import Couple, Region, Sum, box_masks
+        from lib_regional_canvas.regional import Couple, Region, area, decode_paint, link_box, stack
 
         self._stop(plan)
         s, cache = plan["settings"], plan["cache"]
@@ -181,60 +222,107 @@ class RegionalCanvasScript(scripts.Script):
             log("this checkpoint is not supported yet, only SDXL and SD1. The main prompt is used alone.")
             return
 
+        # ---- areas
         H, W = (x.shape[-2], x.shape[-1]) if x is not None else (p.height // 8, p.width // 8)
         view = self._view(p)
-        fx = s["feather"] / max(1, p.width) * (view[2] - view[0])
-        fy = s["feather"] / max(1, p.height) * (view[3] - view[1])
-        masks = box_masks([(r["x"], r["y"], r["w"], r["h"]) for r in s["regions"]], (W, H), (fx, fy), view)
 
+        def soft(box, px, shape="box", paint=None):
+            f = (px / max(1, p.width) * (view[2] - view[0]), px / max(1, p.height) * (view[3] - view[1]))
+            return area(box, (W, H), shape, paint, f, view)
+
+        shown = [r for r in s["regions"] if not r.get("hide")]
+        boxes = {r["id"]: (r["x"], r["y"], r["w"], r["h"]) for r in shown}
+        links = [dict(k, of=[m for m in k["of"] if m in boxes]) for k in s["links"] if _used(k)]
+        links = [k for k in links if len(k["of"]) > 1]
+        at = {r["id"]: i for i, r in enumerate(shown)}
+        pairs = {frozenset((at[a], at[b])) for k in links for a in k["of"] for b in k["of"] if a != b}
+        masks, rest = stack([soft(boxes[r["id"]], r.get("f", s["feather"]), r["shape"], decode_paint(r.get("m")) if r["shape"] == "paint" else None) for r in shown], pairs)
+        if rest is None:
+            rest = soft((0, 0, 1, 1), 0)
+        link_areas = [soft(link_box([boxes[m] for m in k["of"]], k["area"]), max(s["feather"], 24)) for k in links]
+        keep = 1.0  # what interactions leave to the layers under them
+        for k, m in zip(links, link_areas):
+            keep = keep * (1 - k["s"] * m)
+
+        # ---- prompts
         hires = bool(getattr(p, "is_hr_pass", False))
         prompts = (getattr(p, "hr_prompts", None) if hires else None) or getattr(p, "prompts", None) or [p.prompt]
+        negatives = (getattr(p, "hr_negative_prompts", None) if hires else None) or getattr(p, "negative_prompts", None) or [getattr(p, "negative_prompt", "")]
         steps = int((getattr(p, "hr_second_pass_steps", 0) if hires else 0) or p.steps)
-        scene, _ = host.split_prompt(prompts[0])
-        scene = scene.strip().rstrip(",")
+        main, _ = host.split_prompt(prompts[0])
 
-        regions = []
-        for r, mask in zip(s["regions"], masks):
-            if float(mask.max()) < 0.05:
-                log(f"{r['name']}: outside the sampled area or fully covered, skipped")
-                continue
-            text, typed = host.split_prompt(r["prompt"])
-            files = []
-            for name, te, un in typed + [(l["n"], l["w"], l["w"]) for l in r["loras"]]:
+        def encode(text, te):
+            text = host.plain_text(text, steps)
+            key = ("ctx", text, tuple(te), id(p.sd_model))
+            if key not in cache:
+                cache[key] = host.encode(p, text, te)
+            return cache[key]
+
+        def join(*texts):
+            return ", ".join(t for t in (t.strip().strip(",").strip() for t in texts) if t)
+
+        def load(layer):
+            """Prompt without <lora:> tags, text encoder parts, UNet parts."""
+            text, typed = host.split_prompt(layer.get("prompt") or "")
+            te, parts = [], {}
+            for name, wt, wu, lo, hi in [(*t, 0.0, 1.0) for t in typed] + [(l["n"], l["w"], l["w"], l["a"], l["b"]) for l in layer["loras"]]:
                 path = host.find_lora(name)
                 if path is None:
-                    log(f"{r['name']}: LoRA '{name}' not found")
-                elif te or un:
-                    files.append((path, te, un))
-            full = host.plain_text(", ".join(t for t in (scene, text.strip()) if t), steps)
-            key = ("ctx", full, tuple((f, te) for f, te, _ in files), id(p.sd_model))
-            if key not in cache:
-                cache[key] = host.encode(p, full, [(f, te) for f, te, _ in files])
-            layers = {}
-            for path, _, un in files:
-                if not un:
+                    log(f"{layer.get('name')}: LoRA '{name}' not found")
                     continue
-                key2 = ("lora", path, un, id(unet.model))
-                if key2 not in cache:
-                    cache[key2] = host.lora_deltas(unet, host.read_lora(path), un, modules)
-                if not cache[key2]:
-                    log(f"{r['name']}: {os.path.basename(path)} does not fit this checkpoint, skipped")
-                for name, d in cache[key2].items():
-                    layers.setdefault(name, []).append(d)
-            regions.append(Region(r["name"], mask, cache[key], {n: d[0] if len(d) == 1 else Sum(d) for n, d in layers.items()}))
-        if not regions:
+                if wt:
+                    te.append((path, wt))
+                if not wu:
+                    continue
+                key = ("lora", path, wu, id(unet.model))
+                if key not in cache:
+                    cache[key] = host.lora_deltas(unet, host.read_lora(path), wu, modules)
+                if not cache[key]:
+                    log(f"{layer.get('name')}: {os.path.basename(path)} does not fit this checkpoint, skipped")
+                for mod, d in cache[key].items():
+                    parts.setdefault(mod, []).append((d, lo, hi))
+            return text, te, parts
+
+        layers, scene = [], None
+        _, whole_te, whole = load(dict(s["whole"], name="Whole picture"))
+        whole_te = [t for t in whole_te if host.has_te(t[0])]
+        if whole:
+            layers.append(Region("Whole picture", soft((0, 0, 1, 1), 0), loras=whole, everywhere=True))
+        if whole_te:  # their words must also reach the main prompt
+            scene = encode(main, whole_te)
+
+        def add(layer, mask, weight, until, end):
+            if float(mask.max()) < 0.05:
+                log(f"{layer['name']}: outside the sampled area or fully covered, skipped")
+                return
+            text, te, parts = load(layer)
+            neg = layer.get("neg")
+            layers.append(Region(layer["name"], mask, weight, encode(join(main, text), whole_te + te),
+                                 encode(join(negatives[0], neg), []) if neg else None, parts, until, end))
+
+        if _used(s["bg"]):
+            add(dict(s["bg"], name="Background"), rest, rest * keep, s["until"], s["end"])
+        for r, m in zip(shown, masks):
+            if _used(r):
+                until, end = BLENDS.get(r.get("blend"), (s["until"], s["end"]))
+                add(r, m, m * r["s"] * keep, until, end)
+        over = 1.0  # an interaction later in the list lies over the earlier ones
+        for k, m in reversed(list(zip(links, link_areas))):
+            add(k, m, m * k["s"] * over, s["until"], s["end"])
+            over = over * (1 - k["s"] * m)
+        if not layers:
             return
 
-        couple = Couple(regions, until=s["until"], final_prompt=0.0, final_lora=s["end"], progress=host.progress)
+        couple = Couple(layers, scene=scene, progress=host.progress)
         couple.latent_hw = (H, W)
         unet = unet.clone()
         unet.set_model_attn2_patch(couple.attn2_patch)
         unet.set_model_attn2_output_patch(couple.attn2_output_patch)
-        if hasattr(unet, "add_extra_preserved_memory_during_sampling"):  # the region LoRAs sit beside the model
+        if hasattr(unet, "add_extra_preserved_memory_during_sampling"):  # the LoRAs sit beside the model
             seen = {id(d): d for k, v in cache.items() if k[0] == "lora" for d in v.values()}
             unet.add_extra_preserved_memory_during_sampling(sum(d.nbytes() for d in seen.values()))
         p.sd_model.forge_objects.unet = unet
         plan["active"] = couple
         _ACTIVE.add(couple)
         hooked = couple.install(modules)
-        log(f"{len(regions)} regions, {hooked} LoRA layers, latent {W}x{H}{', hires pass' if hires else ''}")
+        log(f"{', '.join(l.name for l in layers)}: {hooked} LoRA layers, latent {W}x{H}{', hires pass' if hires else ''}")

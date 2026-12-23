@@ -65,7 +65,7 @@ def read_lora(path):
             sd = load_file(path, device="cpu")
         else:
             sd = torch.load(path, map_location="cpu", weights_only=True)
-        while len(_file_cache) >= 4:  # keep only the last few files' tensors around
+        while len(_file_cache) >= 8:  # keep only the last few files' tensors around
             _file_cache.pop(next(iter(_file_cache)))
         _file_cache[key] = sd
     return sd
@@ -116,9 +116,18 @@ def lora_deltas(unet, sd, strength, modules):
         except Exception as e:  # unusual adapter types
             log.warning("Regional Canvas: %s skipped (%s)", name, e)
             d = None
-        if d is not None:
+        if d is not None and d.fits(w.shape):
             out[name] = d
     return out
+
+
+def te_part(path):
+    """The text encoder keys of a LoRA file."""
+    return {k: v for k, v in read_lora(path).items() if not k.startswith(("lora_unet_", "unet.", "diffusion_model.", "transformer.", "lycoris_"))}
+
+
+def has_te(path):
+    return bool(te_part(path))
 
 
 def with_te_loras(clip, loras):
@@ -129,7 +138,7 @@ def with_te_loras(clip, loras):
             continue
         # Only the text encoder keys: Neo rejects a file when most of its keys
         # don't match, and without a UNet all of the UNet keys would count.
-        sd = {k: v for k, v in read_lora(path).items() if not k.startswith(("lora_unet_", "unet.", "diffusion_model.", "transformer."))}
+        sd = te_part(path)
         if not sd:
             continue
         try:
