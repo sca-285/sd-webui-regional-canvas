@@ -1,0 +1,48 @@
+/* Regional Canvas. Colours come from the WebUI's theme. */
+.rcanvas-hidden { display: none !important; }
+.rcanvas-on > .label-wrap > span:first-child::after, .rcanvas-on > button > span:first-child::after { content: " · on"; color: var(--color-accent, #d2417e); font-weight: 600; }
+.rcanvas { --rc-dim: var(--body-text-color-subdued, #888); --rc-line: var(--border-color-primary, #8886); --rc-card: var(--block-background-fill, #8881); --rc-in: var(--input-background-fill, #8882); --rc-acc: var(--color-accent, #d2417e); --rc-warn: #a65b00; font-size: 14px; line-height: 1.45; color: var(--body-text-color); }
+.dark .rcanvas { --rc-warn: #ffc37a; }
+.rcanvas.rcanvas.rcanvas *, .rcanvas.rcanvas.rcanvas *::before { box-sizing: border-box; min-width: 0; }
+.rcanvas.rcanvas.rcanvas .rc-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.rcanvas.rcanvas.rcanvas .rc-top { justify-content: space-between; margin-bottom: 8px; }
+.rcanvas.rcanvas.rcanvas .rc-dim { color: var(--rc-dim); font-size: 13px; }
+.rcanvas.rcanvas.rcanvas button { min-height: 32px; margin: 0; padding: 3px 10px; font-weight: 500; box-shadow: none; line-height: 1.3; border: 1px solid var(--rc-line); border-radius: 6px; background: var(--rc-in); color: inherit; font-size: 13px; cursor: pointer; }
+.rcanvas.rcanvas.rcanvas button:hover { border-color: var(--rc-acc); }
+.rcanvas.rcanvas.rcanvas button:disabled { opacity: .4; cursor: default; }
+.rcanvas.rcanvas.rcanvas button.rc-sel { border-color: var(--rc-acc); box-shadow: inset 0 0 0 1px var(--rc-acc); font-weight: 600; }
+.rcanvas.rcanvas.rcanvas :focus-visible { outline: 2px solid var(--rc-acc); outline-offset: 1px; }
+.rcanvas.rcanvas.rcanvas .rc-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.rcanvas.rcanvas.rcanvas.rc-narrow .rc-grid { grid-template-columns: minmax(0, 1fr); }
+.rcanvas.rcanvas.rcanvas .rc-frame { display: flex; justify-content: center; margin: 8px 0; }
+.rcanvas.rcanvas.rcanvas .rc-stage { position: relative; width: 100%; overflow: hidden; border: 1px solid var(--rc-line); border-radius: 6px; background-color: #55505f; background-image: linear-gradient(#fff1 1px, transparent 1px), linear-gradient(90deg, #fff1 1px, transparent 1px); background-size: 12.5% 12.5%; touch-action: none; cursor: crosshair; user-select: none; }
+.rcanvas.rcanvas.rcanvas .rc-stage > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; margin: 0; opacity: .85; }
+.rcanvas.rcanvas.rcanvas .rc-box { position: absolute; border: 2px solid var(--c); border-radius: 3px; cursor: move; }
+.rcanvas.rcanvas.rcanvas .rc-box.rc-sel { border-width: 3px; box-shadow: 0 0 0 1px #000a; }
+.rcanvas.rcanvas.rcanvas .rc-box i { position: absolute; inset: 0; background: var(--c); pointer-events: none; }
+.rcanvas.rcanvas.rcanvas .rc-box b { position: absolute; left: 0; top: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 1px 7px; border-radius: 0 0 5px 0; background: var(--c); color: #111; font-size: 13px; font-weight: 600; pointer-events: none; }
+.rcanvas.rcanvas.rcanvas .rc-box u { position: absolute; display: none; width: 22px; height: 22px; margin: -11px; }
+.rcanvas.rcanvas.rcanvas .rc-box u::before { content: ""; position: absolute; inset: 6px; background: #fff; border: 1px solid #111; border-radius: 2px; }
+.rcanvas.rcanvas.rcanvas .rc-box.rc-sel u { display: block; }
+.rcanvas.rcanvas.rcanvas .rc-card { background: var(--rc-card); border: 1px solid var(--rc-line); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+.rcanvas.rcanvas.rcanvas .rc-card.rc-sel { border-color: var(--c); box-shadow: inset 0 0 0 1px var(--c); }
+.rcanvas.rcanvas.rcanvas .rc-card header { display: flex; gap: 6px; align-items: center; }
+.rcanvas.rcanvas.rcanvas .rc-dot { flex: none; width: 14px; height: 14px; border-radius: 3px; background: var(--c); }
+.rcanvas.rcanvas.rcanvas input[type=text], .rcanvas.rcanvas.rcanvas textarea { width: 100%; border: 1px solid var(--rc-line); border-radius: 6px; background: var(--rc-in); color: inherit; font: inherit; padding: 5px 8px; }
+.rcanvas.rcanvas.rcanvas header input[type=text] { flex: 1; border-color: transparent; background: none; box-shadow: none; font-weight: 600; padding: 4px; }
+.rcanvas.rcanvas.rcanvas textarea { display: block; min-height: 58px; resize: vertical; margin: 6px 0; }
+.rcanvas.rcanvas.rcanvas .rc-lora { display: grid; grid-template-columns: minmax(0, 1fr) 90px 40px 32px; gap: 6px; align-items: center; margin-bottom: 4px; }
+.rcanvas.rcanvas.rcanvas .rc-lora span { overflow-wrap: anywhere; }
+.rcanvas.rcanvas.rcanvas .rc-bad { color: var(--rc-warn); }
+.rcanvas.rcanvas.rcanvas input[type=range] { width: 100%; accent-color: var(--rc-acc); margin: 0; min-height: 26px; }
+.rcanvas.rcanvas.rcanvas .rc-part { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--rc-line); }
+.rcanvas.rcanvas.rcanvas .rc-part svg { display: block; width: 100%; height: 100px; margin: 6px 0; }
+.rcanvas.rcanvas.rcanvas .rc-part svg text { font-size: 13px; fill: currentColor; }
+.rcanvas.rcanvas.rcanvas .rc-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 4px 16px; }
+.rcanvas.rcanvas.rcanvas summary { cursor: pointer; padding: 4px 0; }
+.rcanvas.rcanvas.rcanvas ul { list-style: none; margin: 4px 0 0; padding: 0; }
+.rcanvas.rcanvas.rcanvas li { position: relative; list-style: none; margin: 0; padding: 3px 0 3px 20px; }
+.rcanvas.rcanvas.rcanvas li::marker { content: none; }
+.rcanvas.rcanvas.rcanvas li::before { content: ""; position: absolute; left: 3px; top: 9px; width: 9px; height: 9px; border-radius: 50%; background: #2a9d6f; }
+.rcanvas.rcanvas.rcanvas li.rc-warn { color: var(--rc-warn); }
+.rcanvas.rcanvas.rcanvas li.rc-warn::before { background: currentColor; border-radius: 1px; transform: rotate(45deg); }
