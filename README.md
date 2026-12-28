@@ -4,6 +4,8 @@ Draw regions on the picture and give each one its own prompt and LoRAs. No ratio
 
 **Checkpoints:** SDXL and SD1. Flux is not supported yet: regions are skipped and only the main prompt is used.
 
+<img src="docs/panel.webp" width="640" alt="Regional Canvas with two people, each with a prompt and a LoRA">
+
 ## Use
 
 1. Open **Regional Canvas** under txt2img or img2img. Pick a layout to start from, press **+ Person**, **+ Object** or **+ Area**, or drag on the frame.
